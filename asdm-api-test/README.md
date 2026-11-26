@@ -8,8 +8,9 @@
 ```
 asdm-api-test/
 ├── api.json                  # Postman Collection v2.1（输入）
-├── common.sh                 # 公共库（登录 / req / 断言 / 凭据守卫 / 清理钩子）
+├── common.sh                 # 公共库（登录 / req / 断言 / 凭据守卫 / 环境变量加载）
 ├── run-all.sh                # 批量执行全部领域并汇总
+├── .env.example              # 环境文件示例（复制为 .env 使用，含凭据勿提交）
 ├── bin/jq.exe                # 内置 jq 1.7.1（自动加入 PATH）
 ├── gen/
 │   ├── extract.js            # api.json → gen/domains.json 结构化摘要
@@ -47,10 +48,21 @@ cd asdm-api-test
 ./run-all.sh auth portal          # 指定领域（slug 见文件名）
 bash tests/test_auth_domain.sh    # 单独运行一个领域脚本
 
-# 2) 带真实凭据（覆盖面自动扩大）
+# 2) 环境变量三种传值方式（run-all.sh 与 tests/*.sh 均支持，优先级从高到低）:
+
+# 方式 A — 命令行 KEY=VALUE 参数（自动 export，可多个，与领域 slug 混用）
+./run-all.sh ASDM_LOGIN_EMAIL='you@leansoftx.com' ASDM_LOGIN_PASSWORD='******' auth
+bash tests/test_auth_domain.sh ASDM_TOKEN='<jwt>' ASDM_ALLOW_WRITES=1
+
+# 方式 B — 预先 export（传统方式，值传递给子进程）
 export ASDM_LOGIN_EMAIL='you@leansoftx.com'
 export ASDM_LOGIN_PASSWORD='******'
 ./run-all.sh
+
+# 方式 C — 环境文件（默认自动读取项目根 .env；可复制 .env.example 后填写）
+cp .env.example .env              # 编辑 .env 填入真实凭据（勿提交版本库）
+./run-all.sh                      # .env 存在即自动加载
+./run-all.sh --env-file my.env    # 或显式指定文件（也支持 --env-file=<path>）
 
 # 或直接提供 token 跳过登录
 export ASDM_TOKEN='<jwt>'
@@ -63,10 +75,14 @@ export ASDM_CITIC_SECRET='<secret>'       # Citic 外部接口（SIT 通常不�
 export ASDM_ALLOW_WRITES=1
 ```
 
+> 环境文件仅填充**尚未设置**的变量：命令行 `KEY=VALUE` 与已导出的进程环境变量始终优先。
+> `.env` 格式：每行 `KEY=VALUE`，支持 `#` 注释、空行、可选 `export` 前缀、值可加成对引号。
+
 ## 环境变量
 
 | 变量 | 说明 | 默认 |
 |---|---|---|
+| `ASDM_ENV_FILE` | 环境文件路径（也可用 `--env-file` 传参；仅填充未设置的变量） | `<项目根>/.env`（存在才生效） |
 | `ASDM_BASE_URL` | 目标服务地址 | `https://asdm-sit.leansoftx.com` |
 | `ASDM_LOGIN_EMAIL` / `ASDM_LOGIN_PASSWORD` | 登录账号（**SIT 请务必覆盖**） | `user@example.com` / `Admin@123`（仅文档示例，失败记 SKIP） |
 | `ASDM_TOKEN` | JWT，提供则跳过登录 | 空 |

@@ -333,6 +333,8 @@ for (const dom of summary.domains) {
 # 环境变量: ASDM_BASE_URL / ASDM_LOGIN_EMAIL / ASDM_LOGIN_PASSWORD / ASDM_TOKEN /
 #           ASDM_PAT / ASDM_INTERNAL_TOKEN / ASDM_OPEN_ACCESS_TOKEN / ASDM_CITIC_SECRET /
 #           ASDM_ALLOW_WRITES=1（执行写操作）/ ASDM_TEST_<参数名>（路径参数覆盖）
+# 传值方式: 命令行 KEY=VALUE（本脚本 ASDM_TOKEN=xxx ...）/ export 环境变量 /
+#           环境文件（默认项目根 .env，或 --env-file <path> / ASDM_ENV_FILE 指定，仅填充未设置项）
 # ============================================================================
 set -euo pipefail
 SCRIPT_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"

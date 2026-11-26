@@ -4,12 +4,53 @@
 # 用法:
 #   ./run-all.sh                 # 顺序执行 tests/ 下全部领域脚本
 #   ./run-all.sh auth user_org   # 只执行指定领域（slug，见文件名 test_<slug>_domain.sh）
-# 环境变量与单个脚本一致（见 common.sh 头部）。
+#   ./run-all.sh KEY=VALUE ...   # 命令行环境变量（自动 export 并传递给全部领域脚本）
+#                                #   ./run-all.sh ASDM_TOKEN=xxx ASDM_ALLOW_WRITES=1 auth
+#   ./run-all.sh --env-file .env # 指定环境文件（传递给各领域脚本，由 common.sh 加载；
+#                                #   默认自动读取项目根 .env，存在才生效）
+# 环境变量传值优先级（高→低）: 命令行 KEY=VALUE > 已导出的进程环境变量 > 环境文件
+# 其余环境变量与单个脚本一致（见 common.sh 头部）。
 # 结果: 逐域输出 PASS/FAIL/SKIP，末尾汇总；任一域失败退出码为 1。
 # ============================================================================
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TESTS_DIR="$SCRIPT_DIR/tests"
+
+# ---- 解析命令行参数: KEY=VALUE / --env-file / 领域 slug ----
+DOMAINS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --env-file)
+      if [[ $# -ge 2 && "$2" != -* ]]; then
+        ASDM_ENV_FILE="$2"; export ASDM_ENV_FILE; shift 2
+      else
+        echo "[ERROR] --env-file 缺少参数（用法: --env-file <path>）" >&2; exit 2
+      fi
+      ;;
+    --env-file=*)
+      export ASDM_ENV_FILE="${1#--env-file=}"; shift ;;
+    [A-Za-z_]*=*)
+      _k="${1%%=*}"
+      if [[ "$_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        export "$1"
+      else
+        echo "[WARN] 忽略非法环境变量参数: $1" >&2
+      fi
+      shift ;;
+    -*)
+      echo "[ERROR] 未知参数: $1（用法见 --help）" >&2; exit 2 ;;
+    *)
+      DOMAINS+=("$1"); shift ;;
+  esac
+done
+unset _k 2>/dev/null || true
+
+# 显式指定了 --env-file 但文件不存在时提前告警（各领域脚本由 common.sh 负责实际加载）
+if [[ -n "${ASDM_ENV_FILE:-}" && ! -f "$ASDM_ENV_FILE" ]]; then
+  echo "[WARN] --env-file 指定的环境文件不存在: $ASDM_ENV_FILE（继续执行，仅环境文件不生效）" >&2
+fi
 
 # ---- 结果落盘目录（可用 ASDM_RUN_TS 固定；供 gen/report.js 解析）----
 RUN_TS="${ASDM_RUN_TS:-$(date +%Y%m%d_%H%M%S)}"
@@ -17,9 +58,8 @@ RESULTS_DIR="$SCRIPT_DIR/results/$RUN_TS"
 mkdir -p "$RESULTS_DIR"
 printf '%s' "$RUN_TS" > "$SCRIPT_DIR/results/latest-run.txt"
 
-DOMAINS=("$@")
+# 未指定领域时执行全部
 if [[ ${#DOMAINS[@]} -eq 0 ]]; then
-  DOMAINS=()
   for f in "$TESTS_DIR"/test_*_domain.sh; do
     DOMAINS+=("$(basename "$f" | sed 's/^test_//; s/_domain\.sh$//')")
   done

@@ -4,7 +4,15 @@
 # 所有领域脚本通过 source 引用；也可独立 source 使用。
 # 依赖: curl + jq（缺失 jq 时自动降级 node，并给出安装提示）
 # =============================================================================
-# 环境变量（均可用环境变量覆盖，默认值仅用于本地/文档示例）:
+# 环境变量传值方式（优先级从高到低，tests/*.sh 与 run-all.sh 均支持）:
+#   1. 命令行 KEY=VALUE 参数（自动 export，可多个）:
+#        bash tests/test_auth_domain.sh ASDM_TOKEN=xxx ASDM_ALLOW_WRITES=1
+#        ./run-all.sh ASDM_TOKEN=xxx auth portal
+#   2. 进程环境变量: export ASDM_TOKEN=xxx 后再运行
+#   3. 环境文件: 默认读取项目根目录 .env（存在才生效），或用 --env-file <path>
+#      / ASDM_ENV_FILE 变量指定；仅填充尚未设置的变量，不会覆盖前两类。
+#      格式: 每行 KEY=VALUE，支持 # 注释、空行、可选 export 前缀、值可加成对引号。
+# 配置项说明（默认值仅用于本地/文档示例）:
 #   ASDM_BASE_URL           目标服务地址（默认 SIT）
 #   ASDM_LOGIN_EMAIL/PASSWORD 登录账号（默认文档示例 user@example.com/Admin@123，
 #                            SIT 环境请务必用真实账号覆盖）
@@ -69,6 +77,78 @@ jq() {
 json_get() {
   printf '%s' "$1" | jq -r "$2 // empty" 2>/dev/null
 }
+
+# ---- 命令行环境变量与环境文件加载（须在读取各 ASDM_* 默认值之前执行）----
+# 领域脚本 source 本文件时不带参数，"$@" 即领域脚本的命令行参数；
+# 因此在此统一解析 KEY=VALUE / --env-file，全部 tests/*.sh 自动获得该能力。
+__asdm_apply_cli_env() {
+  local k
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env-file)
+        if [[ $# -ge 2 && "$2" != -* ]]; then
+          ASDM_ENV_FILE="$2"; shift 2
+        else
+          echo "[ERROR] --env-file 缺少参数（用法: --env-file <path>）" >&2; shift
+        fi
+        ;;
+      --env-file=*)
+        ASDM_ENV_FILE="${1#--env-file=}"; shift
+        ;;
+      [A-Za-z_]*=*)
+        k="${1%%=*}"
+        if [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          export "$1"
+        else
+          echo "[WARN] 忽略非法环境变量参数: $1" >&2
+        fi
+        shift
+        ;;
+      *)
+        shift   # 非环境变量参数，留给脚本自身（当前领域脚本不使用位置参数）
+        ;;
+    esac
+  done
+  return 0
+}
+
+__asdm_load_env_file() {
+  local file="$1" line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    [[ "$line" == \#* || "$line" == \;* ]] && continue
+    [[ "$line" == export\ * ]] && line="${line#export }"
+    if [[ "$line" != *=* ]]; then
+      echo "[WARN] 环境文件忽略无法解析的行: $line" >&2; continue
+    fi
+    key="${line%%=*}"; key="${key//[[:space:]]/}"
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "[WARN] 环境文件忽略非法变量名: $line" >&2; continue
+    fi
+    if [[ -n "${!key+x}" ]]; then continue; fi   # 已由命令行/进程环境设置，不覆盖
+    val="${line#*=}"
+    # 去除成对包裹引号
+    if [[ ${#val} -ge 2 && ( "$val" == \"*\" || "$val" == \'*\' ) && "${val:0:1}" == "${val: -1}" ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    export "$key=$val"
+  done < "$file"
+  echo "[NOTE] 已加载环境文件: $file（未覆盖已有环境变量）"
+}
+
+__asdm_apply_cli_env "$@"
+
+if [[ -z "${ASDM_ENV_FILE:-}" ]]; then
+  ASDM_ENV_FILE="$COMMON_DIR/.env"
+  _ASDM_ENV_FILE_DEFAULTED=1
+fi
+if [[ -f "$ASDM_ENV_FILE" ]]; then
+  __asdm_load_env_file "$ASDM_ENV_FILE"
+elif [[ -z "${_ASDM_ENV_FILE_DEFAULTED:-}" ]]; then
+  echo "[WARN] ASDM_ENV_FILE 指定的环境文件不存在: $ASDM_ENV_FILE" >&2
+fi
+unset _ASDM_ENV_FILE_DEFAULTED 2>/dev/null || true
 
 # ---- 环境与变量约定 ----
 BASE_URL="${ASDM_BASE_URL:-https://asdm-sit.leansoftx.com}"
