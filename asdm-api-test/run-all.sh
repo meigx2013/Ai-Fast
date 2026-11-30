@@ -10,7 +10,9 @@
 #                                #   默认自动读取项目根 .env，存在才生效）
 # 环境变量传值优先级（高→低）: 命令行 KEY=VALUE > 已导出的进程环境变量 > 环境文件
 # 其余环境变量与单个脚本一致（见 common.sh 头部）。
-# 结果: 逐域输出 PASS/FAIL/SKIP，末尾汇总；任一域失败退出码为 1。
+# 报告: 结束后自动调用 gen/report.js 生成 reports/api-test-report-<时间戳>.md
+#       （ASDM_NO_REPORT=1 关闭；ASDM_REPORT_DIR 指定输出目录）。
+# 结果: 逐域输出 PASS/FAIL/SKIP，末尾汇总；任一域失败或报告生成失败退出码为 1。
 # ============================================================================
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -104,8 +106,31 @@ for d in "${DOMAINS[@]}"; do
 done
 echo "总计: PASS=$TOTAL_PASS FAIL=$TOTAL_FAIL SKIP=$TOTAL_SKIP"
 echo "详细日志: $RESULTS_DIR"
+
+# ---- 生成 Markdown 报告（gen/report.js）----
+# 可用 ASDM_NO_REPORT=1 关闭；ASDM_REPORT_DIR 指定输出目录（默认 reports/）。
+# 报告脚本在有失败用例时返回 1（属预期），只有脚本自身出错才告警。
+REPORT_FAILED=0
+if [[ "${ASDM_NO_REPORT:-0}" != "1" ]]; then
+  if command -v node >/dev/null 2>&1; then
+    report_out="$(node "$SCRIPT_DIR/gen/report.js" "$RUN_TS" --out "${ASDM_REPORT_DIR:-$SCRIPT_DIR/reports}" 2>&1)"
+    report_rc=$?
+    echo "$report_out"
+    if [[ $report_rc -ne 0 && "$report_out" != *"[OK]"* ]]; then
+      REPORT_FAILED=1
+      echo "[WARN] 报告生成失败（node gen/report.js 返回码 $report_rc），原始日志仍保留在 $RESULTS_DIR" >&2
+    fi
+  else
+    REPORT_FAILED=1
+    echo "[WARN] 未找到 node，跳过报告生成（gen/report.js 需要 Node.js）" >&2
+  fi
+fi
+
 if [[ ${#FAILED_DOMAINS[@]} -gt 0 ]]; then
   echo "失败领域: ${FAILED_DOMAINS[*]}"
+  exit 1
+fi
+if [[ $REPORT_FAILED -eq 1 ]]; then
   exit 1
 fi
 exit 0

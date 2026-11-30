@@ -98,6 +98,57 @@ function markBody(raw) {
   return marked ? { raw: JSON.stringify(o, null, 1), marked: true } : { raw, marked: false };
 }
 
+// ===== SIT 服务端校验特判样例修正（key: "METHOD path"，重新生成时稳定生效）=====
+// 根因均为 SIT 实测：PAT expiresAt 只接受 epoch 秒且 ≤1 年；users-sso 的 provisionMappings
+// 样例 ["string"] 会导致请求体解析失败（服务端期望对象数组，省略该可选字段即可创建成功）
+const BODY_OVERRIDES = {
+  'POST /api/auth/personal-access-tokens': {
+    name: 'example__RUN_ID__',
+    expiresAt: '__EXPIRES_AT__',
+  },
+  'POST /api/users-sso': {
+    iamLoginNo: 'auto___RUN_ID__',
+    email: 'auto___RUN_ID__@example.com',
+    username: 'example__RUN_ID__',
+  },
+};
+
+// 生成 body 构造代码块：含 __RUN_ID__ / "__EXPIRES_AT__" / "__DUMMY_ID__" 占位符时用 sed 运行期替换
+// （带引号占位符替换为不带引号的数值，保证 JSON 数字类型）
+function genBodyBlock(raw, marked) {
+  const subs = [];
+  if (marked || raw.includes('__RUN_ID__')) subs.push('s|__RUN_ID__|${RUN_ID}|g');
+  if (raw.includes('"__EXPIRES_AT__"')) subs.push('s|\\"__EXPIRES_AT__\\"|${EXPIRES_AT}|g');
+  if (raw.includes('"__DUMMY_ID__"')) subs.push('s|\\"__DUMMY_ID__\\"|${DUMMY_ID}|g');
+  const heredoc = `<<'JSONEOF'\n${raw}\nJSONEOF\n)"`;
+  if (!subs.length) return `  local body; body="$(cat ${heredoc}\n`;
+  return `  local body; body="$(sed "${subs.join('; ')}" ${heredoc}\n`;
+}
+
+// DELETE 幂等校验用的体哑化：数字字面量 → "__DUMMY_ID__"（防误删真实 ID，如 userIds:[1]）
+function dummyzeBody(raw) {
+  let o;
+  try { o = JSON.parse(raw); } catch (e) { return raw; }
+  let changed = false;
+  (function walk(x) {
+    if (Array.isArray(x)) {
+      x.forEach((v, i) => {
+        if (typeof v === 'number' && isFinite(v)) { x[i] = '__DUMMY_ID__'; changed = true; }
+        else walk(v);
+      });
+      return;
+    }
+    if (x && typeof x === 'object') {
+      for (const k of Object.keys(x)) {
+        const v = x[k];
+        if (typeof v === 'number' && isFinite(v)) { x[k] = '__DUMMY_ID__'; changed = true; }
+        else walk(v);
+      }
+    }
+  })(o);
+  return changed ? JSON.stringify(o, null, 1) : raw;
+}
+
 // POST → DELETE 配对（取公共前缀最大、长度差 ≤1 且 DELETE 尾段为变量）
 function findDeletePair(post, deletes) {
   const pn = normalizeSegs(post.path);
@@ -130,6 +181,44 @@ ${fn}() {
   else
     log_skip "${label} — 登录失败，见 login_if_needed 输出"
   fi
+}
+`;
+  }
+
+  // --- PAT lookup 特判（SIT 实测：请求体须为 text/plain 裸 PAT 值，JSON 字符串会 404；
+  //     且须先创建临时 PAT——样例 "string" 永远查不到；清理删除的是前置创建的临时 PAT，不动真实凭据）---
+  if (api.method === 'POST' && api.path === '/api/auth/personal-access-tokens/lookup') {
+    const cb = genBodyBlock('{\n "name": "lookup_probe___RUN_ID__",\n "expiresAt": "__EXPIRES_AT__"\n}', false);
+    return `# seq${api.seq} ${bquote(api.folder)} | auth=${api.auth}（定制用例：预创建临时 PAT → text/plain lookup → 配对清理）
+${fn}() {
+  local label="${label} — ${desc}"
+  writes_allowed "\$label" || return 0
+  need_auth jwt "\$label" || return 0
+${cb}  req jwt POST "/api/auth/personal-access-tokens" "\$body" ""
+  if ! expect_status "\$label 前置创建临时PAT" 200; then
+    log_skip "\$label — 前置创建 PAT 失败，无法验证 lookup（见 POST /api/auth/personal-access-tokens 用例）"
+    return 0
+  fi
+  local tok rid
+  tok="\$(json_get "\$BODY" '.data.token')"
+  rid="\$(json_get "\$BODY" '.data.tokenId')"
+  if [[ -z "\$tok" || -z "\$rid" ]]; then
+    note "未能提取临时 PAT token/tokenId，跳过 lookup：\$(head -c 200 <<<"\$BODY")"
+    return 0
+  fi
+  # lookup：服务端要求 Content-Type: text/plain，请求体为裸 PAT 值（JSON 引号包裹会 404）
+  req public POST "/api/auth/personal-access-tokens/lookup" "\$tok" "" text/plain
+  if ! expect_status "\$label" 200; then
+    req jwt DELETE "/api/auth/personal-access-tokens/\${rid}" "" "" || true
+    return 1
+  fi
+  expect_json_top "\$label"
+  # 清理：删除前置创建的临时 PAT（lookup 本身无副作用）
+  req jwt DELETE "/api/auth/personal-access-tokens/\${rid}" "" ""
+  if ! expect_status "\$label 清理删除" 200 404; then return 1; fi
+  # 幂等：再次删除应成功或 404
+  req jwt DELETE "/api/auth/personal-access-tokens/\${rid}" "" ""
+  expect_status "\$label 二次删除(幂等)" 200 404
 }
 `;
   }
@@ -177,6 +266,10 @@ ${fn}() {
   const query = encodeQuery(api);
   const queryArgD = query ? `"${query.replace(/"/g, '\\"')}"` : '""';
   const hasBody = api.body && api.body.mode === 'raw' && api.body.raw;
+  // 特判样例修正优先于 api.json 原始样例
+  const effRaw = BODY_OVERRIDES[`${api.method} ${api.path}`]
+    ? JSON.stringify(BODY_OVERRIDES[`${api.method} ${api.path}`], null, 1)
+    : (hasBody ? api.body.raw : null);
 
   // --- 读接口 ---
   if (isRead) {
@@ -218,19 +311,16 @@ ${fn}() {
     }
     const delPath = delSegs.join('/');
     let bodyBlock = '';
-    if (hasBody) {
-      const mb = markBody(api.body.raw);
-      const sedLine = mb.marked
-        ? `local body; body="\$(sed "s|__RUN_ID__|\${RUN_ID}|g" <<'JSONEOF'\n${mb.raw}\nJSONEOF\n)"`
-        : `local body; body="\$(cat <<'JSONEOF'\n${api.body.raw}\nJSONEOF\n)"`;
-      bodyBlock = `  ${sedLine}\n`;
+    if (effRaw !== null) {
+      const mb = markBody(effRaw);
+      bodyBlock = genBodyBlock(mb.raw, mb.marked);
     }
     const postPathExpr = genPathExpr(api.path);
     return `# seq${api.seq} ${bquote(api.folder)} | auth=${api.auth}（配对清理: ${bquote(pairLabel)}）
 ${fn}() {
   local label="${label} — ${desc}"
   ${authGuard}
-${bodyBlock}  req ${api.auth} ${api.method} "${postPathExpr}" ${hasBody ? '"$body"' : '""'} ${queryArgD}
+${bodyBlock}  req ${api.auth} ${api.method} "${postPathExpr}" ${effRaw !== null ? '"$body"' : '""'} ${queryArgD}
   if ! expect_status "\$label" ${api.expected || 200}; then return 1; fi
   expect_json_top "\$label"
   local rid; rid="\$(extract_id)"
@@ -255,12 +345,22 @@ ${bodyBlock}  req ${api.auth} ${api.method} "${postPathExpr}" ${hasBody ? '"$bod
     const dummyPath = api.path.split('/').map(s =>
       (s.startsWith(':') || s.startsWith('*')) ? '\${DUMMY_ID}' : s
     ).join('/');
+    // 若接口定义了 JSON 请求体（如 batch remove 的 userIds），哑化数字后随请求发送（空体会被 400 拒绝）
+    let delBodyBlock = '';
+    let delHasBody = false;
+    if (effRaw !== null) {
+      const dz = dummyzeBody(effRaw);
+      if (dz.includes('"__DUMMY_ID__"')) {
+        delBodyBlock = genBodyBlock(dz, false);
+        delHasBody = true;
+      }
+    }
     return `# seq${api.seq} ${bquote(api.folder)} | auth=${api.auth}
 ${fn}() {
   local label="${label} — ${desc}"
   ${authGuard}
   # 幂等语义校验：删除"大概率不存在"的资源（DUMMY_ID），期望 200（服务端幂等）或 404
-  req ${api.auth} DELETE "${dummyPath}" "" ${queryArgD}
+${delBodyBlock}  req ${api.auth} DELETE "${dummyPath}" ${delHasBody ? '"$body"' : '""'} ${queryArgD}
   expect_status "\$label (幂等删除校验)" 200 404
 }
 `;
@@ -269,12 +369,9 @@ ${fn}() {
   // PUT/PATCH/POST 未配对
   const pathExpr = genPathExpr(api.path);
   let bodyBlock = '';
-  if (hasBody) {
-    const mb = markBody(api.body.raw);
-    const sedLine = mb.marked
-      ? `local body; body="\$(sed "s|__RUN_ID__|\${RUN_ID}|g" <<'JSONEOF'\n${mb.raw}\nJSONEOF\n)"`
-      : `local body; body="\$(cat <<'JSONEOF'\n${api.body.raw}\nJSONEOF\n)"`;
-    bodyBlock = `  ${sedLine}\n`;
+  if (effRaw !== null) {
+    const mb = markBody(effRaw);
+    bodyBlock = genBodyBlock(mb.raw, mb.marked);
   }
   const expectLine = (api.method === 'PUT' || api.method === 'PATCH')
     ? 'expect_status_missing "\$label" 200 404  # 404→资源不存在(默认ID)，记 SKIP'
@@ -283,7 +380,7 @@ ${fn}() {
 ${fn}() {
   local label="${label} — ${desc}"
   ${authGuard}
-${bodyBlock}  req ${api.auth} ${api.method} "${pathExpr}" ${hasBody ? '"$body"' : '""'} ${queryArgD}
+${bodyBlock}  req ${api.auth} ${api.method} "${pathExpr}" ${effRaw !== null ? '"$body"' : '""'} ${queryArgD}
   ${expectLine}
 }
 `;

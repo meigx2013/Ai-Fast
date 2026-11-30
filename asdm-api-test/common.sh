@@ -178,6 +178,8 @@ ASDM_LOGIN_PASSWORD="${ASDM_LOGIN_PASSWORD:-Admin@123}"
 HTTP_TIMEOUT="${ASDM_HTTP_TIMEOUT:-30}"
 ALLOW_WRITES="${ASDM_ALLOW_WRITES:-0}"
 RUN_ID="${ASDM_RUN_ID:-$(date +%s)_$RANDOM}"
+# PAT 类接口 expiresAt 要求 epoch 秒且 ≤1 年（ISO 字符串与超 1 年均 400），统一取 30 天后
+EXPIRES_AT=$(( $(date +%s) + 2592000 ))
 DUMMY_ID="${ASDM_DUMMY_ID:-999999999}"   # "大概率不存在的资源 ID"，用于幂等删除校验
 
 if [[ "$ASDM_LOGIN_PASSWORD" == "Admin@123" || "$ASDM_LOGIN_EMAIL" == "user@example.com" ]]; then
@@ -205,10 +207,11 @@ log_fail() { FAIL=$((FAIL+1)); _req_time_suffix; echo "  [FAIL] $*${_TIME_SUFFIX
 log_skip() { SKIP=$((SKIP+1)); _req_time_suffix; echo "  [SKIP] $*${_TIME_SUFFIX}"; }
 note()     { echo "  [NOTE] $*"; }
 
-# ---- 统一请求：req <auth> <method> <path> [jsonBody] [queryString]
+# ---- 统一请求：req <auth> <method> <path> [jsonBody] [queryString] [contentType]
 # 结果写入全局 STATUS（http code）与 BODY（响应体）
+# contentType 缺省 application/json；个别接口（如 PAT lookup）要求 text/plain 裸值
 req() {
-  local auth="$1" method="$2" upath="$3" body="${4:-}" query="${5:-}"
+  local auth="$1" method="$2" upath="$3" body="${4:-}" query="${5:-}" ctype="${6:-application/json}"
   local url="${BASE_URL}${upath}"
   [[ -n "$query" ]] && url="${url}?${query}"
   local tmp errout status
@@ -222,7 +225,7 @@ req() {
     pat|public|none) ;;
   esac
   if [[ -n "$body" ]]; then
-    args+=(-H 'Content-Type: application/json' --data "$body")
+    args+=(-H "Content-Type: ${ctype}" --data "$body")
   fi
   local wout errtext
   wout="$(curl "${args[@]}" "$url" 2>"$errout")" || wout="000 0"
@@ -306,7 +309,7 @@ expect_status_missing() {
 # ---- 从 $BODY 提取新建资源 ID（供配对删除清理）----
 extract_id() {
   local f v
-  for f in .data.id .data.guid .data.uid .data.uuid; do
+  for f in .data.id .data.tokenId .data.guid .data.uid .data.uuid; do
     v="$(printf '%s' "$BODY" | jq -r "$f // empty" 2>/dev/null)"
     if [[ -n "$v" && "$v" != "null" && "$v" != *'{'* ]]; then printf '%s' "$v"; return 0; fi
   done
@@ -428,7 +431,10 @@ login_if_needed() {
 
 # ---- 路径参数默认值（可用 ASDM_TEST_<name> 覆盖）----
 path_id() {
-  local name="$1" envName="ASDM_TEST_${name}"
+  # 注意：name 与 envName 必须分开声明——同一行 local 中 ${name} 会在赋值生效前被展开，
+  # set -u 下会报 "name: unbound variable" 并中止函数（曾导致所有路径参数为空、ASDM_TEST_* 覆盖失效）
+  local name="$1"
+  local envName="ASDM_TEST_${name}"
   local v
   eval "v=\${${envName}:-}"
   printf '%s' "${v:-1}"

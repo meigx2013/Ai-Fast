@@ -7,6 +7,8 @@
 # 环境变量: ASDM_BASE_URL / ASDM_LOGIN_EMAIL / ASDM_LOGIN_PASSWORD / ASDM_TOKEN /
 #           ASDM_PAT / ASDM_INTERNAL_TOKEN / ASDM_OPEN_ACCESS_TOKEN / ASDM_CITIC_SECRET /
 #           ASDM_ALLOW_WRITES=1（执行写操作）/ ASDM_TEST_<参数名>（路径参数覆盖）
+# 传值方式: 命令行 KEY=VALUE（本脚本 ASDM_TOKEN=xxx ...）/ export 环境变量 /
+#           环境文件（默认项目根 .env，或 --env-file <path> / ASDM_ENV_FILE 指定，仅填充未设置项）
 # ============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -136,10 +138,10 @@ auth_post_api_auth_personal_access_tokens() {
   local label="POST /api/auth/personal-access-tokens — 完整路径：POST /api/auth/personal-access-tokens（服务：asdm-admin-ser"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(sed "s|__RUN_ID__|${RUN_ID}|g" <<'JSONEOF'
+  local body; body="$(sed "s|__RUN_ID__|${RUN_ID}|g; s|\"__EXPIRES_AT__\"|${EXPIRES_AT}|g" <<'JSONEOF'
 {
  "name": "example__RUN_ID__",
- "expiresAt": "2099-01-01T00:00:00"
+ "expiresAt": "__EXPIRES_AT__"
 }
 JSONEOF
 )"
@@ -203,24 +205,38 @@ auth_post_api_auth_personal_access_tokens_exchange() {
   expect_status "$label 二次删除(幂等)" 200 404
 }
 
-# seq17 asdm-admin-services-core (端口 8880)/PersonalAccessToken | auth=public（配对清理: POST /api/auth/personal-access-tokens/:id）
+# seq17 asdm-admin-services-core (端口 8880)/PersonalAccessToken | auth=public（定制用例：预创建临时 PAT → text/plain lookup → 配对清理）
 auth_post_api_auth_personal_access_tokens_lookup() {
   local label="POST /api/auth/personal-access-tokens/lookup — 完整路径：POST /api/auth/personal-access-tokens/lookup（服务：asdm-ad"
   writes_allowed "$label" || return 0
-  need_auth public "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-"string"
+  need_auth jwt "$label" || return 0
+  local body; body="$(sed "s|__RUN_ID__|${RUN_ID}|g; s|\"__EXPIRES_AT__\"|${EXPIRES_AT}|g" <<'JSONEOF'
+{
+ "name": "lookup_probe___RUN_ID__",
+ "expiresAt": "__EXPIRES_AT__"
+}
 JSONEOF
 )"
-  req public POST "/api/auth/personal-access-tokens/lookup" "$body" ""
-  if ! expect_status "$label" 200; then return 1; fi
-  expect_json_top "$label"
-  local rid; rid="$(extract_id)"
-  if [[ -z "$rid" ]]; then
-    note "未能从响应提取资源 ID，跳过配对清理（请检查是否残留测试数据）：$(head -c 200 <<<"$BODY")"
+  req jwt POST "/api/auth/personal-access-tokens" "$body" ""
+  if ! expect_status "$label 前置创建临时PAT" 200; then
+    log_skip "$label — 前置创建 PAT 失败，无法验证 lookup（见 POST /api/auth/personal-access-tokens 用例）"
     return 0
   fi
-  # 清理：POST /api/auth/personal-access-tokens/:id
+  local tok rid
+  tok="$(json_get "$BODY" '.data.token')"
+  rid="$(json_get "$BODY" '.data.tokenId')"
+  if [[ -z "$tok" || -z "$rid" ]]; then
+    note "未能提取临时 PAT token/tokenId，跳过 lookup：$(head -c 200 <<<"$BODY")"
+    return 0
+  fi
+  # lookup：服务端要求 Content-Type: text/plain，请求体为裸 PAT 值（JSON 引号包裹会 404）
+  req public POST "/api/auth/personal-access-tokens/lookup" "$tok" "" text/plain
+  if ! expect_status "$label" 200; then
+    req jwt DELETE "/api/auth/personal-access-tokens/${rid}" "" "" || true
+    return 1
+  fi
+  expect_json_top "$label"
+  # 清理：删除前置创建的临时 PAT（lookup 本身无副作用）
   req jwt DELETE "/api/auth/personal-access-tokens/${rid}" "" ""
   if ! expect_status "$label 清理删除" 200 404; then return 1; fi
   # 幂等：再次删除应成功或 404
@@ -275,7 +291,15 @@ auth_delete_api_projects_projectId_members_batch() {
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
   # 幂等语义校验：删除"大概率不存在"的资源（DUMMY_ID），期望 200（服务端幂等）或 404
-  req jwt DELETE "/_api/projects/${DUMMY_ID}/members/batch" "" ""
+  local body; body="$(sed "s|\"__DUMMY_ID__\"|${DUMMY_ID}|g" <<'JSONEOF'
+{
+ "userIds": [
+  "__DUMMY_ID__"
+ ]
+}
+JSONEOF
+)"
+  req jwt DELETE "/_api/projects/${DUMMY_ID}/members/batch" "$body" ""
   expect_status "$label (幂等删除校验)" 200 404
 }
 
@@ -386,12 +410,9 @@ auth_post_api_users_sso() {
   need_auth jwt "$label" || return 0
   local body; body="$(sed "s|__RUN_ID__|${RUN_ID}|g" <<'JSONEOF'
 {
- "iamLoginNo": "string",
+ "iamLoginNo": "auto___RUN_ID__",
  "email": "auto___RUN_ID__@example.com",
- "username": "example__RUN_ID__",
- "provisionMappings": [
-  "string"
- ]
+ "username": "example__RUN_ID__"
 }
 JSONEOF
 )"
