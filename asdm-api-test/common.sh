@@ -24,7 +24,10 @@
 #   ASDM_ALLOW_WRITES=1     允许执行写操作（POST/PUT/PATCH/DELETE）
 #   ASDM_RUN_ID             指定运行 ID（不指定则时间戳+随机数，保证唯一）
 #   ASDM_HTTP_TIMEOUT       单请求超时秒数（默认 30）
-#   ASDM_TEST_*             路径参数默认 ID 覆盖（如 ASDM_TEST_id / ASDM_TEST_userId）
+#   ASDM_DUMMY_ID           幂等删除校验用"不存在资源 ID"（默认 999999999）
+#   ASDM_ALLOW_HEAVY_SYNC=1 执行会触发真实组织/成员同步的用例（默认 0，跳过）
+#   ASDM_SYNC_OPERATOR_ID / ASDM_SYNC_TYPE  组织同步操作人 userId / 同步类型
+#   ASDM_TEST_*             路径参数默认 ID 覆盖（如 ASDM_TEST_id / ASDM_TEST_userId / ASDM_TEST_uid）
 # =============================================================================
 
 COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -440,6 +443,82 @@ path_id() {
   printf '%s' "${v:-1}"
 }
 
+# ---- 临时组织助手（供需要真实组织/集合 ID 的用例使用）----
+# 说明：以 RUN_ID 唯一化命名；创建失败返回 1；成功时结果写入 TEMP_ORG_ID/TEMP_ORG_UID，
+#       并登记到 TEMP_ORG_IDS，由退出钩子统一清理（软删除，404 视为已清理）。
+#       调用方须先通过 writes_allowed / need_auth 守卫。
+TEMP_ORG_IDS=()
+TEMP_ORG_ID=""
+TEMP_ORG_UID=""
+asdm_create_temp_org() {
+  local suffix name uid id u
+  suffix="$(printf '%s' "${RUN_ID}" | tr -cd '[:alnum:]')"
+  [[ -n "$suffix" ]] || suffix="$(date +%s)"
+  # 组织名限制 20 字符（SIT：COLLECTION_NAME_TOO_LONG），取时间戳尾部+随机数保证唯一
+  name="at-${suffix: -6}-${RANDOM}"
+  name="${name:0:20}"
+  uid="api-test-org-${suffix}-${RANDOM}"
+  req jwt POST "/api/project/collections" "{\"name\":\"${name}\",\"description\":\"temporary organization created by api test\",\"collectionUid\":\"${uid}\"}" ""
+  if [[ "$STATUS" != "200" ]]; then
+    TEMP_ORG_ID=""; TEMP_ORG_UID=""; return 1
+  fi
+  id="$(printf '%s' "$BODY" | jq -r '.data.id // empty' 2>/dev/null)"
+  u="$(printf '%s' "$BODY" | jq -r '.data.collectionUid // empty' 2>/dev/null)"
+  if [[ -z "$id" || -z "$u" ]]; then
+    TEMP_ORG_ID=""; TEMP_ORG_UID=""; return 1
+  fi
+  TEMP_ORG_ID="$id"; TEMP_ORG_UID="$u"
+  TEMP_ORG_IDS+=("$id")
+  return 0
+}
+asdm_delete_temp_org() {
+  local id="$1"
+  [[ -n "$id" ]] || return 0
+  req jwt DELETE "/api/project/collections/${id}" "" ""
+  [[ "$STATUS" == "200" || "$STATUS" == "404" ]]
+}
+asdm_cleanup_temp_orgs() {
+  local id
+  for id in "${TEMP_ORG_IDS[@]:-}"; do
+    [[ -n "$id" ]] || continue
+    asdm_delete_temp_org "$id" >/dev/null 2>&1 || true
+  done
+}
+# 共享临时组织：注入 uid / collectionUid / collectionId（显式设置的环境变量优先，不覆盖）
+asdm_setup_shared_temp_org() {
+  [[ "$ALLOW_WRITES" == "1" ]] || return 0
+  [[ -n "$TOKEN" ]] || return 0
+  if ! asdm_create_temp_org; then
+    note "临时组织创建失败：依赖真实组织 ID 的用例将回退默认值（可能记 SKIP）"
+    return 0
+  fi
+  export ASDM_TEST_uid="${ASDM_TEST_uid:-$TEMP_ORG_UID}"
+  export ASDM_TEST_collectionUid="${ASDM_TEST_collectionUid:-$TEMP_ORG_UID}"
+  export ASDM_TEST_collectionId="${ASDM_TEST_collectionId:-$TEMP_ORG_ID}"
+  note "已创建临时组织 id=$TEMP_ORG_ID uid=$TEMP_ORG_UID（退出时自动清理）"
+  return 0
+}
+
+# ---- 用户角色映射助手（org-admin 映射；用于需要 mappingId 的接口）----
+# 成功时 USER_MAPPING_ID 为新映射 id；调用方负责用 asdm_delete_user_mapping 清理。
+USER_MAPPING_ID=""
+asdm_create_user_mapping() {
+  local uid="$1"
+  USER_MAPPING_ID=""
+  [[ -n "$uid" ]] || return 1
+  req jwt POST "/api/admin/users/${uid}/rule-mappings" \
+    "{\"collectionId\":\"${ASDM_TEST_collectionId:-1}\",\"projectId\":\"*\",\"ruleName\":\"org-admin\"}" ""
+  [[ "$STATUS" == "200" ]] || return 1
+  USER_MAPPING_ID="$(printf '%s' "$BODY" | jq -r '.data.id // empty' 2>/dev/null)"
+  [[ -n "$USER_MAPPING_ID" ]]
+}
+asdm_delete_user_mapping() {
+  local uid="$1" mid="$2"
+  [[ -n "$uid" && -n "$mid" ]] || return 0
+  req jwt DELETE "/api/admin/users/${uid}/rule-mappings/${mid}" "" ""
+  [[ "$STATUS" == "200" || "$STATUS" == "404" ]]
+}
+
 # ---- 汇总退出 ----
 finish() {
   echo ""
@@ -461,3 +540,6 @@ on_exit() {
   done
 }
 trap on_exit EXIT
+
+# 临时组织统一清理（无创建时为空操作）
+register_cleanup asdm_cleanup_temp_orgs

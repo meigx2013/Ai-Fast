@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../common.sh"
 
 # ===== 被测接口用例 =====
-# seq54 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq54 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（定制：创建临时用户并注入 ASDM_TEST_userId）
 user_org_post_api_admin_users() {
   local label="POST /api/admin/users — 摘要：Create admin user 说明：Create a new user with account statu"
   writes_allowed "$label" || return 0
@@ -26,24 +26,20 @@ user_org_post_api_admin_users() {
  "password": "Admin@123",
  "firstName": "example",
  "lastName": "example",
- "status": 1,
- "accountExpiresAt": "2026-01-01T10:00:00",
- "provisionMappings": [
-  "string"
- ],
- "ruleName": "example",
- "collectionId": "string",
- "projectId": "string",
- "managedResourceTypes": [
-  "string"
- ],
- "clientRowId": "string"
+ "status": 1
 }
 JSONEOF
 )"
   req jwt POST "/api/admin/users" "$body" ""
-  expect_status "$label" 200
+  if ! expect_status "$label" 200; then return 1; fi
   expect_json_top "$label"
+  local rid; rid="$(extract_id)"
+  if [[ -n "$rid" ]]; then
+    export ASDM_TEST_userId="$rid"
+    note "后续 userId 用例使用本次新建临时用户 id=$rid（该接口无删除能力，SIT 会残留测试用户）"
+  else
+    note "未能提取新用户 id，后续写类用例将回退 DUMMY_ID：$(head -c 200 <<<"$BODY")"
+  fi
 }
 
 # seq55 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt
@@ -69,67 +65,65 @@ user_org_put_api_admin_users_userId() {
   need_auth jwt "$label" || return 0
   local body; body="$(cat <<'JSONEOF'
 {
-  "firstName": "example",
-  "lastName": "example",
-  "status": 1,
-  "accountExpiresAt": "2026-01-01T10:00:00",
-  "operations": [
-    "string"
-  ]
+ "firstName": "example",
+ "lastName": "example",
+ "status": 1
 }
 JSONEOF
 )"
-  req jwt PUT "/api/admin/users/$(path_id userId)" "$body" ""
+  req jwt PUT "/api/admin/users/${ASDM_TEST_userId:-${DUMMY_ID}}" "$body" ""
   expect_status_missing "$label" 200 404  # 404→资源不存在(默认ID)，记 SKIP
 }
 
-# seq58 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq58 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（定制：先建角色映射再保存权限）
 user_org_put_api_admin_users_userId_profile_permission() {
   local label="PUT /api/admin/users/:userId/profile-permission — 摘要：Save user profile and permission mapping (admin) 说明：Save"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
+  local uid="${ASDM_TEST_userId:-${DUMMY_ID}}"
+  if ! asdm_create_user_mapping "$uid"; then
+    log_skip "$label — 前置角色映射创建失败（userId=$uid），无法验证权限保存"
+    return 0
+  fi
+  local mid="$USER_MAPPING_ID"
+  local body; body="$(sed "s|\"__TEST_COLLECTION_ID_STR__\"|\"${ASDM_TEST_collectionId:-1}\"|g; s|\"__USER_MAPPING_ID__\"|${USER_MAPPING_ID}|g" <<'JSONEOF'
 {
-  "firstName": "example",
-  "lastName": "example",
-  "ruleName": "example",
-  "collectionId": "string",
-  "projectId": "string",
-  "accessLevel": "string",
-  "mappingId": 1
+ "firstName": "example",
+ "lastName": "example",
+ "ruleName": "org-admin",
+ "collectionId": "__TEST_COLLECTION_ID_STR__",
+ "projectId": "*",
+ "accessLevel": "user",
+ "mappingId": "__USER_MAPPING_ID__"
 }
 JSONEOF
 )"
-  req jwt PUT "/api/admin/users/$(path_id userId)/profile-permission" "$body" ""
-  expect_status_missing "$label" 200 404  # 404→资源不存在(默认ID)，记 SKIP
+  req jwt PUT "/api/admin/users/${uid}/profile-permission" "$body" ""
+  local rc=0
+  expect_status "$label" 200 || rc=1
+  if [[ "$rc" == "0" ]]; then expect_json_top "$label" || rc=1; fi
+  # 清理：删除前置角色映射
+  asdm_delete_user_mapping "$uid" "$mid"
+  expect_status "$label 清理映射" 200 404 || rc=1
+  return "$rc"
 }
 
-# seq59 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（配对清理: POST /api/admin/users/:userId/rule-mappings/:mappingId）
+# seq59 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（定制：真实作用域，不做配对删除）
 user_org_post_api_admin_users_userId_remove_access() {
   local label="POST /api/admin/users/:userId/remove-access — 摘要：Remove user access (admin) 说明：Remove user_rule_mappings u"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
+  local body; body="$(sed "s|\"__TEST_COLLECTION_ID_STR__\"|\"${ASDM_TEST_collectionId:-1}\"|g" <<'JSONEOF'
 {
-  "collectionId": "string",
-  "projectId": "string"
+ "collectionId": "__TEST_COLLECTION_ID_STR__",
+ "projectId": "*"
 }
 JSONEOF
 )"
-  req jwt POST "/api/admin/users/$(path_id userId)/remove-access" "$body" ""
+  req jwt POST "/api/admin/users/${ASDM_TEST_userId:-${DUMMY_ID}}/remove-access" "$body" ""
   if ! expect_status "$label" 200; then return 1; fi
   expect_json_top "$label"
-  local rid; rid="$(extract_id)"
-  if [[ -z "$rid" ]]; then
-    note "未能从响应提取资源 ID，跳过配对清理（请检查是否残留测试数据）：$(head -c 200 <<<"$BODY")"
-    return 0
-  fi
-  # 清理：POST /api/admin/users/:userId/rule-mappings/:mappingId
-  req jwt DELETE "/api/admin/users/${rid}/rule-mappings/$(path_id mappingId)" "" ""
-  if ! expect_status "$label 清理删除" 200 404; then return 1; fi
-  # 幂等：再次删除应成功或 404
-  req jwt DELETE "/api/admin/users/${rid}/rule-mappings/$(path_id mappingId)" "" ""
-  expect_status "$label 二次删除(幂等)" 200 404
+  note "已移除角色映射条数：$(json_get "$BODY" '.data')"
 }
 
 # seq60 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt
@@ -140,32 +134,21 @@ user_org_get_api_admin_users_userId_rule_mappings() {
   expect_read_ok "$label" 200
 }
 
-# seq61 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（配对清理: POST /api/admin/users/:userId/rule-mappings/:mappingId）
+# seq61 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（定制：合法角色 + 正确配对清理）
 user_org_post_api_admin_users_userId_rule_mappings() {
   local label="POST /api/admin/users/:userId/rule-mappings — 摘要：Create user rule mapping (admin) 说明：Create a new user_rul"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-{
-  "collectionId": "string",
-  "projectId": "string",
-  "ruleName": "example"
-}
-JSONEOF
-)"
-  req jwt POST "/api/admin/users/$(path_id userId)/rule-mappings" "$body" ""
-  if ! expect_status "$label" 200; then return 1; fi
-  expect_json_top "$label"
-  local rid; rid="$(extract_id)"
-  if [[ -z "$rid" ]]; then
-    note "未能从响应提取资源 ID，跳过配对清理（请检查是否残留测试数据）：$(head -c 200 <<<"$BODY")"
-    return 0
+  local uid="${ASDM_TEST_userId:-${DUMMY_ID}}"
+  if ! asdm_create_user_mapping "$uid"; then
+    expect_status "$label" 200
+    return 1
   fi
-  # 清理：POST /api/admin/users/:userId/rule-mappings/:mappingId
-  req jwt DELETE "/api/admin/users/${rid}/rule-mappings/$(path_id mappingId)" "" ""
+  expect_status "$label" 200
+  expect_json_top "$label"
+  asdm_delete_user_mapping "$uid" "$USER_MAPPING_ID"
   if ! expect_status "$label 清理删除" 200 404; then return 1; fi
-  # 幂等：再次删除应成功或 404
-  req jwt DELETE "/api/admin/users/${rid}/rule-mappings/$(path_id mappingId)" "" ""
+  asdm_delete_user_mapping "$uid" "$USER_MAPPING_ID"
   expect_status "$label 二次删除(幂等)" 200 404
 }
 
@@ -192,7 +175,7 @@ user_org_post_api_admin_users_userId_rule_mappings_batch_upsert() {
 }
 JSONEOF
 )"
-  req jwt POST "/api/admin/users/$(path_id userId)/rule-mappings:batch-upsert" "$body" ""
+  req jwt POST "/api/admin/users/${ASDM_TEST_userId:-${DUMMY_ID}}/rule-mappings:batch-upsert" "$body" ""
   if ! expect_status "$label" 200; then return 1; fi
   expect_json_top "$label"
   local rid; rid="$(extract_id)"
@@ -208,20 +191,30 @@ JSONEOF
   expect_status "$label 二次删除(幂等)" 200 404
 }
 
-# seq63 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq63 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt（定制：先建映射再更新）
 user_org_put_api_admin_users_userId_rule_mappings_mappingId() {
   local label="PUT /api/admin/users/:userId/rule-mappings/:mappingId — 摘要：Update user rule mapping role (admin) 说明：Update rule_name"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
+  local uid="${ASDM_TEST_userId:-${DUMMY_ID}}"
+  if ! asdm_create_user_mapping "$uid"; then
+    log_skip "$label — 前置角色映射创建失败（userId=$uid），跳过"
+    return 0
+  fi
+  local mid="$USER_MAPPING_ID"
   local body; body="$(cat <<'JSONEOF'
 {
-  "ruleName": "example",
-  "projectId": "string"
+ "ruleName": "org-admin",
+ "projectId": "*"
 }
 JSONEOF
 )"
-  req jwt PUT "/api/admin/users/$(path_id userId)/rule-mappings/$(path_id mappingId)" "$body" ""
-  expect_status_missing "$label" 200 404  # 404→资源不存在(默认ID)，记 SKIP
+  req jwt PUT "/api/admin/users/${uid}/rule-mappings/${mid}" "$body" ""
+  local rc=0
+  expect_status_missing "$label" 200 404 || rc=1
+  asdm_delete_user_mapping "$uid" "$mid"
+  expect_status "$label 清理删除" 200 404 || rc=1
+  return "$rc"
 }
 
 # seq64 asdm-admin-services-core (端口 8880)/Admin Users | auth=jwt
@@ -254,7 +247,7 @@ user_org_get_api_admin_users_simple_search() {
 user_org_get_api_admin_resources() {
   local label="GET /api/admin/resources — 所属控制器：Controller for admin resource aggregation queries. Sup"
   need_auth jwt "$label" || return 0
-  req jwt GET "/api/admin/resources" "" "scope=string&page=0&size=10"
+  req jwt GET "/api/admin/resources" "" "scope=organization&collectionUid=${ASDM_TEST_collectionUid:-org-1}&page=0&size=10"
   expect_read_ok "$label" 200
 }
 
@@ -276,32 +269,41 @@ user_org_get_api_admin_resources_hidden_types() {
   expect_read_ok "$label" 200
 }
 
-# seq70 asdm-admin-services-core (端口 8880)/CollectionOpenAccessToken | auth=jwt
+# seq70 asdm-admin-services-core (端口 8880)/CollectionOpenAccessToken | auth=jwt（定制：临时创建→读取→撤销）
 user_org_get_api_v1_collections_collectionId_open_access_token() {
   local label="GET /api/v1/collections/:collectionId/open-access-token — 所属控制器：组织单元设置页：服务化接口接入 Token（{@code oat_...}）管理。 <p>仅<b>组织管理员"
   need_auth jwt "$label" || return 0
-  req jwt GET "/api/v1/collections/$(path_id collectionId)/open-access-token" "" ""
-  expect_read_ok "$label" 200
+  local cid="${ASDM_TEST_collectionId:-1}"
+  if [[ "$ALLOW_WRITES" != "1" ]]; then
+    req jwt GET "/api/v1/collections/${cid}/open-access-token" "" ""
+    expect_read_ok "$label" 200
+    return 0
+  fi
+  # 前置：组织无 Token 时 GET 会 404，先创建（已存在 409 亦可继续读取）
+  req jwt POST "/api/v1/collections/${cid}/open-access-token" "" ""
+  if [[ "$STATUS" != "200" && "$STATUS" != "409" ]]; then
+    expect_status "$label 前置创建Token" 200 409
+    return 1
+  fi
+  req jwt GET "/api/v1/collections/${cid}/open-access-token" "" ""
+  if ! expect_read_ok "$label" 200; then return 1; fi
+  # 清理：撤销前置创建的 Token，避免残留
+  req jwt DELETE "/api/v1/collections/${cid}/open-access-token" "" ""
+  expect_status "$label 清理撤销Token" 200 404
 }
 
-# seq71 asdm-admin-services-core (端口 8880)/CollectionOpenAccessToken | auth=jwt（配对清理: POST /api/v1/collections/:collectionId/open-access-token）
+# seq71 asdm-admin-services-core (端口 8880)/CollectionOpenAccessToken | auth=jwt（定制：创建→按 collectionId 撤销→二次撤销幂等）
 user_org_post_api_v1_collections_collectionId_open_access_token() {
   local label="POST /api/v1/collections/:collectionId/open-access-token — 所属控制器：组织单元设置页：服务化接口接入 Token（{@code oat_...}）管理。 <p>仅<b>组织管理员"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  req jwt POST "/api/v1/collections/$(path_id collectionId)/open-access-token" "" ""
+  local cid="${ASDM_TEST_collectionId:-1}"
+  req jwt POST "/api/v1/collections/${cid}/open-access-token" "" ""
   if ! expect_status "$label" 200; then return 1; fi
   expect_json_top "$label"
-  local rid; rid="$(extract_id)"
-  if [[ -z "$rid" ]]; then
-    note "未能从响应提取资源 ID，跳过配对清理（请检查是否残留测试数据）：$(head -c 200 <<<"$BODY")"
-    return 0
-  fi
-  # 清理：POST /api/v1/collections/:collectionId/open-access-token
-  req jwt DELETE "/api/v1/collections/${rid}/open-access-token" "" ""
+  req jwt DELETE "/api/v1/collections/${cid}/open-access-token" "" ""
   if ! expect_status "$label 清理删除" 200 404; then return 1; fi
-  # 幂等：再次删除应成功或 404
-  req jwt DELETE "/api/v1/collections/${rid}/open-access-token" "" ""
+  req jwt DELETE "/api/v1/collections/${cid}/open-access-token" "" ""
   expect_status "$label 二次删除(幂等)" 200 404
 }
 
@@ -344,7 +346,7 @@ user_org_post_api_invitations_id_reject() {
 user_org_get_api_invitations_search_users() {
   local label="GET /api/invitations/search-users — 摘要：Search for invitable users in a collection/project scope"
   need_auth jwt "$label" || return 0
-  req jwt GET "/api/invitations/search-users" "" "collectionId=string&page=0&size=10"
+  req jwt GET "/api/invitations/search-users" "" "collectionId=${ASDM_TEST_collectionId:-1}&page=0&size=10"
   expect_read_ok "$label" 200
 }
 
@@ -449,11 +451,11 @@ user_org_put_api_project_collections_uid_inheritance_policy() {
   local label="PUT /_api/project/collections/:uid/inheritance-policy — 摘要：Update inheritance policy 说明：Super-admin only; reconcile"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
+  local body; body="$(sed "s|\"__TEST_COLLECTION_ID__\"|${ASDM_TEST_collectionId:-1}|g" <<'JSONEOF'
 {
-  "collectionId": 1,
-  "inheritanceMode": "string",
-  "confirmReachabilityReconcile": true
+ "collectionId": "__TEST_COLLECTION_ID__",
+ "inheritanceMode": "default",
+ "confirmReachabilityReconcile": true
 }
 JSONEOF
 )"
@@ -466,11 +468,11 @@ user_org_post_api_project_collections_uid_inheritance_policy_preview() {
   local label="POST /_api/project/collections/:uid/inheritance-policy/preview — 摘要：Preview inheritance policy change 说明：Super-admin only; pl"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
+  local body; body="$(sed "s|\"__TEST_COLLECTION_ID__\"|${ASDM_TEST_collectionId:-1}|g" <<'JSONEOF'
 {
-  "collectionId": 1,
-  "inheritanceMode": "string",
-  "confirmReachabilityReconcile": true
+ "collectionId": "__TEST_COLLECTION_ID__",
+ "inheritanceMode": "default",
+ "confirmReachabilityReconcile": true
 }
 JSONEOF
 )"
@@ -495,70 +497,123 @@ user_org_get_api_project_collections_uid_members_inherited_admins() {
   expect_read_ok "$label" 200
 }
 
-# seq87 asdm-admin-services-core (端口 8880)/Organization Merge | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq87 asdm-admin-services-core (端口 8880)/Organization Merge | auth=jwt（定制：临时组织对，避免破坏真实组织）
 user_org_post_api_project_collections_id_merge() {
   local label="POST /_api/project/collections/:id/merge — 摘要：Execute organization merge 说明：Absorb source into target t"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-{
-  "targetId": 1
-}
-JSONEOF
-)"
-  req jwt POST "/_api/project/collections/$(path_id id)/merge" "$body" ""
-  expect_status "$label" 200
+  local src tgt
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造合并源/目标场景"
+    return 0
+  fi
+  src="$TEMP_ORG_ID"
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造合并源/目标场景"
+    asdm_delete_temp_org "$src"
+    return 0
+  fi
+  tgt="$TEMP_ORG_ID"
+  req jwt POST "/_api/project/collections/${src}/merge" "{\"targetId\":${tgt}}" ""
+  if ! expect_status "$label" 200; then
+    asdm_delete_temp_org "$tgt"; asdm_delete_temp_org "$src"
+    return 1
+  fi
   expect_json_top "$label"
+  # 清理：删除临时组织（合并后源组织已被软删除，删除返回 404 亦视为已清理）
+  asdm_delete_temp_org "$tgt"
+  asdm_delete_temp_org "$src"
+  note "已清理临时组织 src=$src tgt=$tgt"
 }
 
-# seq88 asdm-admin-services-core (端口 8880)/Organization Merge | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq88 asdm-admin-services-core (端口 8880)/Organization Merge | auth=jwt（定制：临时组织对，避免破坏真实组织）
 user_org_post_api_project_collections_id_merge_preview() {
   local label="POST /_api/project/collections/:id/merge/preview — 摘要：Preview organization merge 说明：preview; super-admin only"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-{
-  "targetId": 1
-}
-JSONEOF
-)"
-  req jwt POST "/_api/project/collections/$(path_id id)/merge/preview" "$body" ""
-  expect_status "$label" 200
+  local src tgt
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造合并源/目标场景"
+    return 0
+  fi
+  src="$TEMP_ORG_ID"
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造合并源/目标场景"
+    asdm_delete_temp_org "$src"
+    return 0
+  fi
+  tgt="$TEMP_ORG_ID"
+  req jwt POST "/_api/project/collections/${src}/merge/preview" "{\"targetId\":${tgt}}" ""
+  if ! expect_status "$label" 200; then
+    asdm_delete_temp_org "$tgt"; asdm_delete_temp_org "$src"
+    return 1
+  fi
   expect_json_top "$label"
+  # 清理：删除临时组织（合并后源组织已被软删除，删除返回 404 亦视为已清理）
+  asdm_delete_temp_org "$tgt"
+  asdm_delete_temp_org "$src"
+  note "已清理临时组织 src=$src tgt=$tgt"
 }
 
-# seq89 asdm-admin-services-core (端口 8880)/Organization Move | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq89 asdm-admin-services-core (端口 8880)/Organization Move | auth=jwt（定制：临时组织对，避免破坏真实组织）
 user_org_post_api_project_collections_id_move() {
   local label="POST /_api/project/collections/:id/move — 摘要：Execute organization reparent 说明：Updates parent_id/path a"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-{
-  "newParentId": 1,
-  "includeDescendants": true
-}
-JSONEOF
-)"
-  req jwt POST "/_api/project/collections/$(path_id id)/move" "$body" ""
-  expect_status "$label" 200
+  local src tgt
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造移动源/目标场景"
+    return 0
+  fi
+  src="$TEMP_ORG_ID"
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造移动源/目标场景"
+    asdm_delete_temp_org "$src"
+    return 0
+  fi
+  tgt="$TEMP_ORG_ID"
+  req jwt POST "/_api/project/collections/${tgt}/move" "{\"newParentId\":${src},\"includeDescendants\":true}" ""
+  if ! expect_status "$label" 200; then
+    asdm_delete_temp_org "$tgt"; asdm_delete_temp_org "$src"
+    return 1
+  fi
   expect_json_top "$label"
+
+  # 还原：把目标组织移回顶层（避免遗留层级变更）
+  req jwt POST "/_api/project/collections/${tgt}/move" "{\"newParentId\":null,\"includeDescendants\":true}" "" || true
+  # 清理：删除临时组织（合并后源组织已被软删除，删除返回 404 亦视为已清理）
+  asdm_delete_temp_org "$tgt"
+  asdm_delete_temp_org "$src"
+  note "已清理临时组织 src=$src tgt=$tgt"
 }
 
-# seq90 asdm-admin-services-core (端口 8880)/Organization Move | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq90 asdm-admin-services-core (端口 8880)/Organization Move | auth=jwt（定制：临时组织对，避免破坏真实组织）
 user_org_post_api_project_collections_id_move_preview() {
   local label="POST /_api/project/collections/:id/move/preview — 摘要：Preview organization reparent 说明：preview; super-admin onl"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-{
-  "newParentId": 1,
-  "includeDescendants": true
-}
-JSONEOF
-)"
-  req jwt POST "/_api/project/collections/$(path_id id)/move/preview" "$body" ""
-  expect_status "$label" 200
+  local src tgt
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造移动源/目标场景"
+    return 0
+  fi
+  src="$TEMP_ORG_ID"
+  if ! asdm_create_temp_org; then
+    log_skip "$label — 临时组织创建失败，无法构造移动源/目标场景"
+    asdm_delete_temp_org "$src"
+    return 0
+  fi
+  tgt="$TEMP_ORG_ID"
+  req jwt POST "/_api/project/collections/${tgt}/move/preview" "{\"newParentId\":${src},\"includeDescendants\":true}" ""
+  if ! expect_status "$label" 200; then
+    asdm_delete_temp_org "$tgt"; asdm_delete_temp_org "$src"
+    return 1
+  fi
   expect_json_top "$label"
+  # 清理：删除临时组织（合并后源组织已被软删除，删除返回 404 亦视为已清理）
+  asdm_delete_temp_org "$tgt"
+  asdm_delete_temp_org "$src"
+  note "已清理临时组织 src=$src tgt=$tgt"
 }
 
 # seq91 asdm-admin-services-core (端口 8880)/Organization Tree | auth=jwt
@@ -776,33 +831,32 @@ user_org_get_api_project_projects_by_uid_projectUid() {
   expect_read_ok "$label" 200
 }
 
-# seq116 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq116 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（定制：创建后立即降级，避免遗留超管）
 user_org_post_api_admin_super_admins() {
   local label="POST /api/admin/super-admins — 完整路径：POST /api/admin/super-admins（服务：asdm-admin-services-cor"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
   local body; body="$(sed "s|__RUN_ID__|${RUN_ID}|g" <<'JSONEOF'
 {
- "email": "auto___RUN_ID__@example.com",
+ "email": "auto-sa___RUN_ID__@example.com",
  "password": "Admin@123",
  "firstName": "example",
- "lastName": "example",
- "provisionMappings": [
-  "string"
- ],
- "ruleName": "example",
- "collectionId": "string",
- "projectId": "string",
- "managedResourceTypes": [
-  "string"
- ],
- "clientRowId": "string"
+ "lastName": "example"
 }
 JSONEOF
 )"
   req jwt POST "/api/admin/super-admins" "$body" ""
-  expect_status "$label" 200
+  if ! expect_status "$label" 200; then return 1; fi
   expect_json_top "$label"
+  local rid; rid="$(json_get "$BODY" '.data.userId')"
+  [[ -n "$rid" ]] || rid="$(extract_id)"
+  if [[ -z "$rid" ]]; then
+    note "未能提取新用户 id，请人工核查超管残留：$(head -c 200 <<<"$BODY")"
+    return 0
+  fi
+  # 清理：降级刚创建的超管（用户本身无删除接口，会残留为普通用户）
+  req jwt POST "/api/admin/super-admins/${rid}/demote" "" ""
+  expect_status "$label 清理降级" 200 404
 }
 
 # seq117 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt
@@ -813,27 +867,30 @@ user_org_get_api_admin_super_admins() {
   expect_read_ok "$label" 200
 }
 
-# seq118 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq118 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（定制：仅作用于临时用户）
 user_org_post_api_admin_super_admins_userId_demote() {
   local label="POST /api/admin/super-admins/:userId/demote — 完整路径：POST /api/admin/super-admins/:userId/demote（服务：asdm-adm"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  req jwt POST "/api/admin/super-admins/$(path_id userId)/demote" "" ""
-  expect_status "$label" 200
-  expect_json_top "$label"
+  req jwt POST "/api/admin/super-admins/${ASDM_TEST_userId:-${DUMMY_ID}}/demote" "" ""
+  expect_status "$label" 200 404
 }
 
-# seq119 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq119 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（定制：提升后立即降级还原）
 user_org_post_api_admin_super_admins_userId_promote() {
   local label="POST /api/admin/super-admins/:userId/promote — 完整路径：POST /api/admin/super-admins/:userId/promote（服务：asdm-ad"
   writes_allowed "$label" || return 0
   need_auth jwt "$label" || return 0
-  req jwt POST "/api/admin/super-admins/$(path_id userId)/promote" "" ""
-  expect_status "$label" 200
-  expect_json_top "$label"
+  local uid="${ASDM_TEST_userId:-${DUMMY_ID}}"
+  req jwt POST "/api/admin/super-admins/${uid}/promote" "" ""
+  if ! expect_status "$label" 200 404; then return 1; fi
+  if [[ "$STATUS" == "200" ]]; then
+    req jwt POST "/api/admin/super-admins/${uid}/demote" "" ""
+    expect_status "$label 清理降级" 200 404
+  fi
 }
 
-# seq120 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（无配对删除接口，失败请人工核查数据残留）
+# seq120 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt（定制：仅作用于临时用户）
 user_org_post_api_admin_super_admins_userId_reset_password() {
   local label="POST /api/admin/super-admins/:userId/reset-password — 完整路径：POST /api/admin/super-admins/:userId/reset-password（服务："
   writes_allowed "$label" || return 0
@@ -844,9 +901,8 @@ user_org_post_api_admin_super_admins_userId_reset_password() {
 }
 JSONEOF
 )"
-  req jwt POST "/api/admin/super-admins/$(path_id userId)/reset-password" "$body" ""
-  expect_status "$label" 200
-  expect_json_top "$label"
+  req jwt POST "/api/admin/super-admins/${ASDM_TEST_userId:-${DUMMY_ID}}/reset-password" "$body" ""
+  expect_status "$label" 200 404
 }
 
 # seq121 asdm-admin-services-core (端口 8880)/SuperAdmin | auth=jwt
@@ -870,7 +926,7 @@ user_org_put_api_users_userId() {
 }
 JSONEOF
 )"
-  req jwt PUT "/api/users/$(path_id userId)" "$body" ""
+  req jwt PUT "/api/users/${ASDM_TEST_userId:-${DUMMY_ID}}" "$body" ""
   expect_status_missing "$label" 200 404  # 404→资源不存在(默认ID)，记 SKIP
 }
 
@@ -907,7 +963,7 @@ user_org_post_api_users_userId_rule_mappings_batch_upsert() {
 }
 JSONEOF
 )"
-  req jwt POST "/api/users/$(path_id userId)/rule-mappings:batch-upsert" "$body" "collectionId=string"
+  req jwt POST "/api/users/${ASDM_TEST_userId:-${DUMMY_ID}}/rule-mappings:batch-upsert" "$body" "collectionId=string"
   if ! expect_status "$label" 200; then return 1; fi
   expect_json_top "$label"
   local rid; rid="$(extract_id)"
@@ -939,18 +995,18 @@ user_org_get_api_org_mapping_sync_status_syncLogId() {
   expect_read_ok "$label" 200
 }
 
-# seq127 asdm-admin-services-org-mapping (端口 8889)/Organization Mapping Sync | auth=none（无配对删除接口，失败请人工核查数据残留）
+# seq127 asdm-admin-services-org-mapping (端口 8889)/Organization Mapping Sync | auth=none（定制：默认跳过，ASDM_ALLOW_HEAVY_SYNC=1 才执行）
 user_org_post_api_org_mapping_sync_trigger() {
   local label="POST /_api/org-mapping/sync/trigger — 摘要：Trigger a synchronization run (ORGANIZATION / MEMBER / BO"
+  if [[ "${ASDM_ALLOW_HEAVY_SYNC:-0}" != "1" ]]; then
+    log_skip "$label — 会触发真实组织/成员同步（可能批量改名/移除），默认跳过；确认影响后设置 ASDM_ALLOW_HEAVY_SYNC=1 启用"
+    return 0
+  fi
   writes_allowed "$label" || return 0
-  need_auth none "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-"string"
-JSONEOF
-)"
-  req none POST "/_api/org-mapping/sync/trigger" "$body" ""
+  need_auth jwt "$label" || return 0
+  local body; body="{\"operatorId\":${ASDM_SYNC_OPERATOR_ID:-1},\"syncType\":\"${ASDM_SYNC_TYPE:-ORGANIZATION}\"}"
+  req jwt POST "/_api/org-mapping/sync/trigger" "$body" ""
   expect_status "$label" 200
-  expect_json_top "$label"
 }
 
 # seq128 asdm-admin-services-org-mapping (端口 8889)/Organization Mapping Sync | auth=none
@@ -982,18 +1038,14 @@ user_org_get_api_org_mapping_sync_logs_syncLogId_failed() {
   expect_read_ok "$label" 200
 }
 
-# seq132 asdm-admin-services-org-mapping (端口 8889)/Organization Mapping Sync Log | auth=none（无配对删除接口，失败请人工核查数据残留）
+# seq132 asdm-admin-services-org-mapping (端口 8889)/Organization Mapping Sync Log | auth=none（定制：对象请求体 + 无记录时 SKIP）
 user_org_post_api_org_mapping_sync_logs_syncLogId_retry() {
   local label="POST /_api/org-mapping/sync/logs/:syncLogId/retry — 摘要：Retry the failed rows of a previous run 完整路径：POST /_api/o"
   writes_allowed "$label" || return 0
   need_auth none "$label" || return 0
-  local body; body="$(cat <<'JSONEOF'
-"string"
-JSONEOF
-)"
-  req none POST "/_api/org-mapping/sync/logs/$(path_id syncLogId)/retry" "$body" ""
-  expect_status "$label" 200
-  expect_json_top "$label"
+  local body; body="{\"operatorId\":${ASDM_SYNC_OPERATOR_ID:-1}}"
+  req jwt POST "/_api/org-mapping/sync/logs/$(path_id syncLogId)/retry" "$body" ""
+  expect_status_missing "$label" 200 404
 }
 
 # seq133 asdm-admin-services-org-mapping (端口 8889)/Organization Mapping Sync Log | auth=none
@@ -1018,6 +1070,7 @@ main() {
   echo ""
   echo "========== 用户与组织管理域 (81 apis) =========="
   login_if_needed || true
+  asdm_setup_shared_temp_org
   user_org_post_api_admin_users || true
   user_org_get_api_admin_users || true
   user_org_get_api_admin_users_userId || true

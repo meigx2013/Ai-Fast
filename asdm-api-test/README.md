@@ -88,10 +88,17 @@ export ASDM_ALLOW_WRITES=1
 | `ASDM_TOKEN` | JWT，提供则跳过登录 | 空 |
 | `ASDM_PAT` / `ASDM_INTERNAL_TOKEN` / `ASDM_OPEN_ACCESS_TOKEN` / `ASDM_CITIC_SECRET` | 各类鉴权凭据 | 空（缺失时对应接口 SKIP） |
 | `ASDM_ALLOW_WRITES` | `1` 时执行写操作 | `0`（全部写操作 SKIP） |
+| `ASDM_ALLOW_HEAVY_SYNC` | `1` 时执行会触发真实组织/成员同步的用例（`/_api/org-mapping/sync/*`，有数据变更风险） | `0`（跳过） |
+| `ASDM_SYNC_OPERATOR_ID` / `ASDM_SYNC_TYPE` | 组织同步的操作人 userId / 同步类型 | `1` / `ORGANIZATION` |
 | `ASDM_RUN_ID` | 运行 ID（写操作唯一后缀） | 时间戳+随机数 |
-| `ASDM_TEST_<参数名>` | 路径参数覆盖，如 `ASDM_TEST_projectId=42` | `1` |
+| `ASDM_TEST_<参数名>` | 路径参数覆盖（如 `ASDM_TEST_projectId=42`、`ASDM_TEST_userId=2`、`ASDM_TEST_uid=<组织uid>`；完整参数名清单见 `.env.example`） | `1`（资源不存在时记 SKIP） |
 | `ASDM_DUMMY_ID` | DELETE 幂等校验用的"不存在资源 ID" | `999999999` |
 | `ASDM_HTTP_TIMEOUT` | 单请求超时（秒） | `30` |
+| `ASDM_NO_REPORT` / `ASDM_REPORT_DIR` | 关闭报告生成 / 报告输出目录（`run-all.sh`） | `0` / `reports/` |
+| `ASDM_RUN_TS` | 固定结果目录时间戳（`results/<RUN_TS>/`，`run-all.sh`） | 当前时间 |
+
+> `.env.example` 中的参数值由人工维护；脚本执行（包括 AI 自动执行）只读取，禁止改写其中已有的值。
+> 联调中新识别的「必须人工提供」的参数，只能以新增条目形式补充到 `.env.example`。
 
 ## 幂等性设计
 
@@ -104,6 +111,8 @@ export ASDM_ALLOW_WRITES=1
   - POST + 可配对同域 DELETE：走「创建 → 提取 ID → 删除 → 再删（断言 200/404 幂等）」链，无残留。
   - DELETE：对 `DUMMY_ID`（不存在资源）执行，断言 200（服务端幂等）或 404，防误删真实数据。
   - PUT/PATCH：404 → SKIP（资源不存在）。
+- **组织同步重接口**：`/_api/org-mapping/sync/trigger` 等会触发真实组织/成员同步，默认 SKIP；
+  人工确认影响后设置 `ASDM_ALLOW_HEAVY_SYNC=1` 才执行。
 - **永久跳过**：改密码 / 登出（作废 JWT）/ 注册（创建真实用户无自清理）/ 实例
   stop·start·restart·migrate·reset·clean 等状态破坏段 / 静态路径整体删除 / multipart 文件上传。
 - **退出码**：全部通过或全部跳过 = 0；有 FAIL = 1。末尾输出 `PASS= FAIL= SKIP=` 汇总。
